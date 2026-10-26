@@ -271,7 +271,16 @@ namespace {
     std::filesystem::path IniPath() {
         wchar_t Exe[MAX_PATH]{};
         GetModuleFileNameW(nullptr, Exe, MAX_PATH);
-        return std::filesystem::path(Exe).parent_path() / L"mods" / L"RaidHelper.ini";
+        const auto Mods = std::filesystem::path(Exe).parent_path() / L"mods";
+        const auto Shared = Mods / L"RaidHelper.ini";
+        const char* Account = CachedHost && CachedHost->AccountName ? CachedHost->AccountName() : "";
+        if (!*Account) return Shared;
+        const auto Folder = Mods / L"RaidHelper" / L"accounts" / Account;
+        std::error_code Error;
+        std::filesystem::create_directories(Folder, Error);
+        const auto Own = Folder / L"RaidHelper.ini";
+        if (!std::filesystem::exists(Own, Error)) std::filesystem::copy_file(Shared, Own, Error);
+        return Own;
     }
 
     int ReadInt(const wchar_t* Key, const int Default) {
