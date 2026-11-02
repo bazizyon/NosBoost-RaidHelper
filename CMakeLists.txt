@@ -30,6 +30,7 @@ add_library(RaidHelper SHARED
         RaidHelper/GameCall.cpp
         RaidHelper/GameHint.cpp
         RaidHelper/ItemCatalog.cpp
+        RaidHelper/resources.rc
         WidgetKit/WidgetKit.cpp
         WidgetKit/Dropdown.cpp
         ${imgui_SOURCE_DIR}/imgui.cpp
@@ -40,6 +41,7 @@ add_library(RaidHelper SHARED
 
 target_include_directories(RaidHelper PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/assets
         ${CMAKE_CURRENT_SOURCE_DIR}/WidgetKit
         ${nosboost_sdk_SOURCE_DIR}/classes
         ${nosboost_sdk_SOURCE_DIR}/classes/enums

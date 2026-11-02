@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "ModContract.h"
+#include "ModPinsClient.h"
 #include "WidgetKit.h"
 #include "Memory.h"
 #include "TLBSWidget.h"
@@ -1270,12 +1271,20 @@ extern "C" {
         return Requirements;
     }
 
-    __declspec(dllexport) void ModStartup(ImGuiContext* Context, const ImGuiMemAllocFunc AllocFunc,
-                                          const ImGuiMemFreeFunc FreeFunc, void* AllocUserData,
-                                          const ModHost* Host) {
+    __declspec(dllexport) void ModStart(ImGuiContext* Context, const ImGuiMemAllocFunc AllocFunc,
+                                        const ImGuiMemFreeFunc FreeFunc, void* AllocUserData,
+                                        const ModHost* Host, const uint32_t HostSize) {
         ImGui::SetCurrentContext(Context);
         ImGui::SetAllocatorFunctions(AllocFunc, FreeFunc, AllocUserData);
         CachedHost = Host;
+        {
+            HMODULE Self = nullptr;
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(&ModStart), &Self);
+            const HRSRC Found = FindResourceA(Self, "ICON", MAKEINTRESOURCEA(10));
+            const HGLOBAL Loaded = Found ? LoadResource(Self, Found) : nullptr;
+            if (const void* Png = Loaded ? LockResource(Loaded) : nullptr) Pins::SetIcon(Host, "RaidHelper", 0, Png, SizeofResource(Self, Found));
+        }
         LoadSettings();
         LoadLearned();
         EffectCatalog::Load();
@@ -1470,7 +1479,9 @@ extern "C" {
         }
     }
 
-    __declspec(dllexport) void ModTick(const TLBSWidget*, TickContext) {}
+    __declspec(dllexport) void ModTick(const TLBSWidget*, TickContext) {
+        Pins::Tick();
+    }
 
     __declspec(dllexport) void ModToggleMainWindow() {
         PendingToggle = true;
