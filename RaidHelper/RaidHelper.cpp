@@ -56,8 +56,10 @@ namespace {
 
     constexpr int LeverVnum = 1135;
     constexpr int PulledLeverVnum = 1136;
-    constexpr ULONGLONG CreditWindowMs = 3000;
-    constexpr ULONGLONG LateFlipWindowMs = 500;
+    // The raid counter drops ~3 ms before the pulled lever's out 9 / in 9 1136 (every pull in the raid logs).
+    constexpr ULONGLONG CreditFreshMs = 150;
+    // A drop no lever update claimed goes to a pull seen as a trap shortly before it.
+    constexpr ULONGLONG LateCreditMs = 1500;
     constexpr int32_t MiniMapAtlas = 1593835568;
     constexpr int32_t RaidAtlas = 1593835784;
 
@@ -185,9 +187,13 @@ namespace {
     std::set<int> Took;
     std::unordered_map<long, int> LeverStates;
     std::unordered_set<long> RemovedObjects;
-    bool HasLateFlip = false;
-    LeverKey LateFlip{};
-    ULONGLONG LateFlipTime = 0;
+    std::unordered_map<long, Position> LeverPositions;
+    struct TrapGuess {
+        ULONGLONG Time;
+        LeverKey Key;
+    };
+    std::vector<TrapGuess> TrapGuesses;
+    std::vector<ULONGLONG> Credits;
     int RoomWidth = -1;
     int RoomHeight = -1;
     int RoomMap = -1;
@@ -195,8 +201,6 @@ namespace {
     ULONGLONG SeenRoomAt = 0;
     constexpr ULONGLONG RoomSettleMs = 1000;
     int LastLeversLeft = -1;
-    int PendingCredit = 0;
-    ULONGLONG CreditTime = 0;
     std::atomic<bool> LearnedDirty{false};
     std::atomic<bool> InRaid{false};
 
@@ -347,15 +351,20 @@ namespace {
         WriteValue(L"DrawnMinimap", Config.View.Minimap ? L"1" : L"0");
     }
 
-    std::filesystem::path LearnedPath() {
-        return IniPath().parent_path() / L"RaidHelper" / L"levers.txt";
+    std::filesystem::path ModsFolder() {
+        wchar_t Exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, Exe, MAX_PATH);
+        return std::filesystem::path(Exe).parent_path() / L"mods";
     }
 
-    void LoadLearned() {
-        std::map<LeverKey, LeverRecord> Loaded;
-        std::map<SizeKey, LeverRecord> LoadedSizes;
-        std::set<int> LoadedTook;
-        std::ifstream File(LearnedPath());
+    // Lever positions are shared knowledge, one file for every account.
+    std::filesystem::path LearnedPath() {
+        return ModsFolder() / L"RaidHelper" / L"levers.txt";
+    }
+
+    void ReadLearned(const std::filesystem::path& Path, std::map<LeverKey, LeverRecord>& Loaded,
+                     std::map<SizeKey, LeverRecord>& LoadedSizes, std::set<int>& LoadedTook) {
+        std::ifstream File(Path);
         std::string Line;
         while (std::getline(File, Line)) {
             std::istringstream Words(Line);
@@ -381,6 +390,36 @@ namespace {
                 }
             }
         }
+    }
+
+    void LoadLearned() {
+        std::map<LeverKey, LeverRecord> Loaded;
+        std::map<SizeKey, LeverRecord> LoadedSizes;
+        std::set<int> LoadedTook;
+        ReadLearned(LearnedPath(), Loaded, LoadedSizes, LoadedTook);
+        // Per-account files from when levers were saved per account: fold them in once.
+        bool Merged = false;
+        std::error_code Error;
+        for (const auto& Entry : std::filesystem::directory_iterator(ModsFolder() / L"RaidHelper" / L"accounts", Error)) {
+            const auto Old = Entry.path() / L"RaidHelper" / L"levers.txt";
+            if (!std::filesystem::exists(Old, Error)) continue;
+            std::map<LeverKey, LeverRecord> Theirs;
+            std::map<SizeKey, LeverRecord> TheirSizes;
+            std::set<int> TheirTook;
+            ReadLearned(Old, Theirs, TheirSizes, TheirTook);
+            for (const auto& [Key, Record] : Theirs) {
+                LeverRecord& Into = Loaded[Key];
+                Into.Good = (std::max)(Into.Good, Record.Good);
+                Into.Bad = (std::max)(Into.Bad, Record.Bad);
+            }
+            for (const auto& [Key, Record] : TheirSizes) {
+                if (!LoadedSizes.contains(Key)) LoadedSizes[Key] = Record;
+            }
+            LoadedTook.insert(TheirTook.begin(), TheirTook.end());
+            std::filesystem::rename(Old, Entry.path() / L"RaidHelper" / L"levers.merged.txt", Error);
+            Merged = true;
+        }
+        if (Merged) LearnedDirty = true;
         std::lock_guard Lock(TargetLock);
         Learned = std::move(Loaded);
         BySize = std::move(LoadedSizes);
@@ -455,20 +494,43 @@ namespace {
         return Found != Learned.end() && Found->second.Bad > Found->second.Good;
     }
 
-    void LearnPull(const Position& Lever, const bool AllowTrap) {
-        if (RoomMap < 0) return;
+    void SettleCredits(const ULONGLONG Now) {
+        for (auto It = Credits.begin(); It != Credits.end();) {
+            if (Now - *It <= CreditFreshMs) {
+                ++It;
+                continue;
+            }
+            for (auto Guess = TrapGuesses.rbegin(); Guess != TrapGuesses.rend(); ++Guess) {
+                if (*It < Guess->Time || *It - Guess->Time > LateCreditMs) continue;
+                LeverRecord& Record = Learned[Guess->Key];
+                if (Record.Bad > 0) Record.Bad--;
+                Record.Good++;
+                LearnedDirty = true;
+                TrapGuesses.erase(std::next(Guess).base());
+                break;
+            }
+            It = Credits.erase(It);
+        }
+        std::erase_if(TrapGuesses, [&](const TrapGuess& Guess) { return Now - Guess.Time > LateCreditMs; });
+    }
+
+    // Returns false when no counter drop backs the pull and traps aren't allowed.
+    bool LearnPull(const Position& Lever, const bool AllowTrap) {
+        if (RoomMap < 0) return false;
+        const ULONGLONG Now = GetTickCount64();
+        SettleCredits(Now);
         const LeverKey Key{RoomMap, Lever.X, Lever.Y};
-        LeverRecord& Record = Learned[Key];
-        if (PendingCredit > 0 && GetTickCount64() - CreditTime <= CreditWindowMs) {
-            PendingCredit--;
-            Record.Good++;
+        if (!Credits.empty()) {
+            Credits.erase(Credits.begin());
+            Learned[Key].Good++;
         } else if (AllowTrap) {
-            Record.Bad++;
-            HasLateFlip = true;
-            LateFlip = Key;
-            LateFlipTime = GetTickCount64();
+            Learned[Key].Bad++;
+            TrapGuesses.push_back({Now, Key});
+        } else {
+            return false;
         }
         LearnedDirty = true;
+        return true;
     }
 
     bool OnIn(const Packet::InPacket& Packet) {
@@ -486,6 +548,7 @@ namespace {
         } else if (Packet.entityType == EntityType::Object && Packet.entityVNum == LeverVnum) {
             std::lock_guard Lock(TargetLock);
             LeverStates[Packet.entityID] = LeverVnum;
+            LeverPositions[Packet.entityID] = {Packet.xPos, Packet.yPos};
             Targets[Packet.entityID] = {Kind::Lever, Packet.xPos, Packet.yPos};
             Dirty = true;
         } else if (Packet.entityType == EntityType::Object && Packet.entityVNum == PulledLeverVnum) {
@@ -519,17 +582,10 @@ namespace {
     bool OnRaidCounters(const Packet::RaidMbfPacket& Packet) {
         InRaid = true;
         std::lock_guard Lock(TargetLock);
+        const ULONGLONG Now = GetTickCount64();
+        SettleCredits(Now);
         if (LastLeversLeft >= 0 && Packet.leversLeft < LastLeversLeft) {
-            PendingCredit += LastLeversLeft - Packet.leversLeft;
-            CreditTime = GetTickCount64();
-            if (HasLateFlip && CreditTime - LateFlipTime <= LateFlipWindowMs) {
-                LeverRecord& Record = Learned[LateFlip];
-                if (Record.Bad > 0) Record.Bad--;
-                Record.Good++;
-                PendingCredit--;
-                LearnedDirty = true;
-            }
-            HasLateFlip = false;
+            Credits.insert(Credits.end(), LastLeversLeft - Packet.leversLeft, Now);
         }
         LastLeversLeft = Packet.leversLeft;
         return true;
@@ -558,7 +614,16 @@ namespace {
     bool OnOut(const Packet::OutPacket& Packet) {
         if (Packet.entityType != EntityType::Monster && Packet.entityType != EntityType::Object) return true;
         std::lock_guard Lock(TargetLock);
-        if (Packet.entityType == EntityType::Object) RemovedObjects.insert(Packet.entityID);
+        if (Packet.entityType == EntityType::Object) {
+            RemovedObjects.insert(Packet.entityID);
+            // Someone else's pull often sends only out 9; a counter drop right before it makes it a correct lever.
+            const auto State = LeverStates.find(Packet.entityID);
+            const auto Where = LeverPositions.find(Packet.entityID);
+            if (State != LeverStates.end() && State->second == LeverVnum && Where != LeverPositions.end()
+                && LearnPull(Where->second, false)) {
+                State->second = PulledLeverVnum;
+            }
+        }
         if (Targets.erase(Packet.entityID)) Dirty = true;
         return true;
     }
@@ -570,9 +635,10 @@ namespace {
         Targets.clear();
         LeverStates.clear();
         RemovedObjects.clear();
-        HasLateFlip = false;
+        LeverPositions.clear();
+        TrapGuesses.clear();
+        Credits.clear();
         LastLeversLeft = -1;
-        PendingCredit = 0;
         Dirty = true;
         return true;
     }
@@ -1353,6 +1419,7 @@ extern "C" {
                 Dirty = true;
             }
             AdoptSizeLevers(tickContext);
+            if (!Credits.empty()) SettleCredits(GetTickCount64());
         }
 
         const bool HaveMiniMap = EnsureContainer(Root);
