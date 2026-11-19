@@ -414,7 +414,7 @@ namespace MapImage {
         Image.Height = static_cast<int>(std::ceil(Map.Height * Scale));
         Image.Rgba.assign(static_cast<size_t>(Image.Width) * Image.Height * 4, 0);
         const float Band = EdgeHalfWidth * EdgeSlope / Scale;
-        constexpr Shade Fill{110, 160, 220, 60};
+        constexpr Shade Fill{38, 58, 88, 255};
         constexpr Shade Edge{225, 240, 255, 255};
         constexpr Shade Outside{0, 0, 0, 0};
         for (int V = 0; V < Image.Height; V++) {
