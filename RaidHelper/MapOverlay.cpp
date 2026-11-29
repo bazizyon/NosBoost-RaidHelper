@@ -1,4 +1,4 @@
-#define NOMINMAX
+﻿#define NOMINMAX
 #include <windows.h>
 
 #include "MapOverlay.h"
@@ -19,9 +19,10 @@ namespace MapOverlay {
         constexpr float ScreenShare = 0.7f;
         constexpr float MaxScale = 8.0f;
         constexpr int MaxTextureSide = 2048;
-        constexpr int16_t ArrowShown = 28;
+        constexpr int16_t ArrowShown = 36;
         constexpr int16_t PlayerShown = 12;
-        constexpr int16_t MonsterShown = 9;
+        constexpr int16_t MonsterShown = 7;
+        constexpr int16_t MarkScale = 2;
         constexpr int16_t ItemShown = 13;
         constexpr uint32_t MinimapImageBase = 0x5551D000;
         constexpr uint32_t MinimapCaches[] = {0, 2};
@@ -263,14 +264,16 @@ namespace MapOverlay {
                 Self = CreatePicture(Host, Container);
             }
             TLBSWidgetList* Children = Root->childrenList;
+            bool Placing = false;
             if (AttachedTo != Root || Children->index_of(Container) < 0) {
                 Attach(Root, Container);
                 AttachedTo = Root;
+                Placing = true;
             }
             const int32_t NaviIndex = Children->index_of(Navi);
             const int32_t Index = Children->index_of(Container);
-            const int32_t Wanted = Index > NaviIndex ? NaviIndex + 1 : NaviIndex;
-            if (NaviIndex >= 0 && Index != Wanted) Children->move_to_index(Container, static_cast<uint32_t>(Wanted));
+            if (NaviIndex >= 0 && (Placing || Index < NaviIndex))
+                Children->move_to_index(Container, static_cast<uint32_t>(Index > NaviIndex ? NaviIndex + 1 : NaviIndex));
             const int Width = Root->rect.right - Root->rect.left, Height = Root->rect.bottom - Root->rect.top;
             Place(Container, 0, 0, Width, Height);
             for (Pool* Layer : Layers) Place(Layer->Layer, 0, 0, Width, Height);
@@ -477,7 +480,8 @@ namespace MapOverlay {
                 Y = Moving->second.Y;
             }
             Draw(Host, Target.Boss ? BossPool : LeverPool, View.X(X), View.Y(Y), Target.Image, 512, 512,
-                 Target.Frame, Target.Width, Target.Height, MarkShade);
+                 Target.Frame, static_cast<int16_t>(Target.Width * MarkScale),
+                 static_cast<int16_t>(Target.Height * MarkScale), MarkShade);
         }
         for (Pool* Layer : Layers) {
             for (size_t i = Layer->Used; i < Layer->Widgets.size(); i++) Show(Layer->Widgets[i], false);
@@ -491,7 +495,7 @@ namespace MapOverlay {
                      {static_cast<int16_t>(Frame * MapImage::ArrowSize), 0, MapImage::ArrowSize, MapImage::ArrowSize});
             Place(Self, static_cast<int>(std::lround(View.X(Me.X))) - ArrowShown / 2,
                   static_cast<int>(std::lround(View.Y(Me.Y))) - ArrowShown / 2, ArrowShown, ArrowShown);
-            Tint(Self, MarkShade);
+            Tint(Self, Color(255, 255, 255, 255));
             Show(Self, true);
         } else {
             Show(Self, false);
