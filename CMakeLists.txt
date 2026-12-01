@@ -27,9 +27,14 @@ add_library(RaidHelper SHARED
         RaidHelper/EffectCatalog.cpp
         RaidHelper/MapImage.cpp
         RaidHelper/MapOverlay.cpp
+        RaidHelper/MapKey.cpp
+        RaidHelper/PickupRange.cpp
         RaidHelper/GameCall.cpp
         RaidHelper/GameHint.cpp
         RaidHelper/ItemCatalog.cpp
+        RaidHelper/Raids/Raids.cpp
+        RaidHelper/Raids/Glacerus.cpp
+        RaidHelper/Raids/ZoneWarning.cpp
         RaidHelper/resources.rc
         WidgetKit/WidgetKit.cpp
         WidgetKit/Dropdown.cpp
@@ -43,6 +48,7 @@ target_include_directories(RaidHelper PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/assets
         ${CMAKE_CURRENT_SOURCE_DIR}/WidgetKit
+        ${CMAKE_CURRENT_SOURCE_DIR}/RaidHelper
         ${nosboost_sdk_SOURCE_DIR}/classes
         ${nosboost_sdk_SOURCE_DIR}/classes/enums
         ${nosboost_sdk_SOURCE_DIR}/classes/structs

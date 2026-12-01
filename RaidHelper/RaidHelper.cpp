@@ -21,14 +21,20 @@
 #include "RaidMbfPacket.h"
 #include "DropPacket.h"
 #include "ThrowPacket.h"
+#include "CModePacket.h"
 #include "GroundEffects.h"
 #include "EffectCatalog.h"
 #include "MapImage.h"
 #include "MapOverlay.h"
+#include "MapKey.h"
+#include "PickupRange.h"
 #include "GameHint.h"
+#include "Raids/RaidModule.h"
+#include "Raids/ZoneWarning.h"
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -56,6 +62,7 @@ namespace {
 
     constexpr int LeverVnum = 1135;
     constexpr int PulledLeverVnum = 1136;
+    constexpr int SkullVnum = 1101;
     // The raid counter drops ~3 ms before the pulled lever's out 9 / in 9 1136 (every pull in the raid logs).
     constexpr ULONGLONG CreditFreshMs = 150;
     // A drop no lever update claimed goes to a pull seen as a trap shortly before it.
@@ -85,26 +92,35 @@ namespace {
     constexpr int DefaultLeverIcon = 0;
     constexpr int DefaultBossIcon = 2;
 
-    constexpr uint16_t WindowWidth = 350;
-    constexpr uint16_t WindowHeight = 476;
+    constexpr uint16_t WindowWidth = 400;
+    constexpr int16_t PageTop = WidgetKit::GameTabsBottom;
+    constexpr uint16_t WindowHeight = PageTop + 280;
+    constexpr int PageCount = 4;
     constexpr int16_t Pad = 14;
     constexpr int16_t TextNudge = -1;
     constexpr int16_t DropdownArrow = 17;
-    constexpr int16_t LeverTop = 42;
-    constexpr int16_t BossTop = 72;
-    constexpr int16_t CountTop = 102;
-    constexpr int16_t EffectsTop = 128;
-    constexpr int16_t CorrectEffectTop = 154;
-    constexpr int16_t TrapEffectTop = 182;
-    constexpr int16_t StatusTop = 218;
-    constexpr int16_t LearnedTop = 236;
-    constexpr int16_t ForgetTop = 258;
-    constexpr int16_t OverlayTop = 296;
-    constexpr int16_t EverywhereTop = 322;
-    constexpr int16_t CenterTop = 348;
-    constexpr int16_t OpacityTop = 374;
-    constexpr int16_t MinimapTop = 404;
-    constexpr int16_t ThrowTop = 430;
+    constexpr int16_t LeverTop = 8;
+    constexpr int16_t BossTop = 38;
+    constexpr int16_t CountTop = 68;
+    constexpr int16_t SkullTop = 94;
+    constexpr int16_t EffectsTop = 120;
+    constexpr int16_t CorrectEffectTop = 146;
+    constexpr int16_t TrapEffectTop = 174;
+    constexpr int16_t StatusTop = 204;
+    constexpr int16_t LearnedTop = 220;
+    constexpr int16_t ForgetTop = 238;
+    constexpr int16_t OverlayTop = 8;
+    constexpr int16_t EverywhereTop = 34;
+    constexpr int16_t CenterTop = 60;
+    constexpr int16_t OpacityTop = 86;
+    constexpr int16_t MinimapTop = 116;
+    constexpr int16_t ThrowTop = 8;
+    constexpr int16_t HideOthersTop = 34;
+    constexpr int16_t PickupTop = 60;
+    constexpr int16_t PickupCellsTop = 86;
+    constexpr int DefaultPickupCells = 8;
+    constexpr int MinPickupCells = 4;
+    constexpr int MaxPickupCells = 30;
     constexpr long NoOwner = -1;
     constexpr int OpacityStep = 10;
     constexpr int16_t EffectLabelWidth = 96;
@@ -131,6 +147,7 @@ namespace {
 
     const Color HintColor(255, 190, 190, 190);
     const Color WarnColor(255, 255, 110, 90);
+    const Color RaidTitleColor(255, 255, 204, 80);
     const Color CountColor(255, 255, 255, 255);
     const Color CountShadow(255, 0, 0, 0);
 
@@ -149,12 +166,16 @@ namespace {
         int LeverIcon = DefaultLeverIcon;
         int BossIcon = DefaultBossIcon;
         std::wstring ExtraBossVnums;
+        bool SkullTraps = true;
         bool ShowEffects = true;
         int CorrectEffect = DefaultCorrectEffect;
         int TrapEffect = DefaultTrapEffect;
         bool Overlay = true;
         bool OverlayEverywhere = false;
         bool LandLoot = false;
+        bool HideOthers = false;
+        bool LongPickup = false;
+        int PickupCells = DefaultPickupCells;
         MapOverlay::Options View;
     };
 
@@ -188,6 +209,7 @@ namespace {
     std::unordered_map<long, int> LeverStates;
     std::unordered_set<long> RemovedObjects;
     std::unordered_map<long, Position> LeverPositions;
+    std::unordered_set<long> Skulled;
     struct TrapGuess {
         ULONGLONG Time;
         LeverKey Key;
@@ -203,6 +225,8 @@ namespace {
     int LastLeversLeft = -1;
     std::atomic<bool> LearnedDirty{false};
     std::atomic<bool> InRaid{false};
+    std::atomic<uint64_t> RaidSeenAt{0};
+    constexpr uint64_t RaidSeenFor = 3000;
 
     struct LeverEffect {
         uint32_t Handle = 0;
@@ -242,10 +266,16 @@ namespace {
     std::wstring CountText;
 
     TEWCustomPanelWidget* Window = nullptr;
+    TLBSWidget* Pages[PageCount]{};
+    WidgetKit::GameTab PageTabs[PageCount];
+    int OpenPage = 0;
+    TLBSWidget* Building = nullptr;
+    uint32_t HostBytes = 0;
     TLBSWidget* LeverBox = nullptr;
     TLBSWidget* BossBox = nullptr;
     TLBSWidget* CountBox = nullptr;
     TLBSWidget* EffectsBox = nullptr;
+    TLBSWidget* SkullBox = nullptr;
     WidgetKit::Dropdown* LeverPicker = nullptr;
     WidgetKit::Dropdown* BossPicker = nullptr;
     TEWControlWidget* LeverPreview = nullptr;
@@ -260,8 +290,14 @@ namespace {
     TLBSWidget* CenterBox = nullptr;
     TLBSWidget* MinimapBox = nullptr;
     TLBSWidget* LandBox = nullptr;
+    TLBSWidget* HideOthersBox = nullptr;
     std::atomic<bool> LandLootOn{false};
+    std::atomic<bool> HideOthersOn{false};
+    std::atomic<bool> RaidWon{false};
     TEWLabel* OpacityLabel = nullptr;
+    TEWLabel* PickupLabel = nullptr;
+    std::wstring PickupText;
+    TLBSWidget* PickupBox = nullptr;
     std::wstring OpacityText;
 
     constexpr int16_t HelpWidth = 22;
@@ -300,25 +336,39 @@ namespace {
         return Index >= 0 && Index < IconCount ? Index : Default;
     }
 
+    void ApplyPickupRange() {
+        PickupRange::Set(Config.LongPickup ? static_cast<float>(Config.PickupCells) * 0.5f : 0.0f);
+    }
+
     void LoadSettings() {
         Config.ShowLevers = ReadInt(L"ShowLevers", 1) != 0;
         Config.ShowBosses = ReadInt(L"ShowBosses", 1) != 0;
         Config.ShowCount = ReadInt(L"ShowCount", 1) != 0;
         Config.LeverIcon = ClampIcon(ReadInt(L"LeverIcon", DefaultLeverIcon), DefaultLeverIcon);
         Config.BossIcon = ClampIcon(ReadInt(L"BossIcon", DefaultBossIcon), DefaultBossIcon);
+        Config.SkullTraps = ReadInt(L"SkullTraps", 1) != 0;
         Config.ShowEffects = ReadInt(L"ShowEffects", 1) != 0;
         Config.CorrectEffect = std::max(0, ReadInt(L"CorrectEffect", DefaultCorrectEffect));
         Config.TrapEffect = std::max(0, ReadInt(L"TrapEffect", DefaultTrapEffect));
         Config.Overlay = ReadInt(L"Overlay", 1) != 0;
         Config.OverlayEverywhere = ReadInt(L"OverlayEverywhere", 0) != 0;
         Config.LandLoot = ReadInt(L"LandLoot", 0) != 0;
+        Config.HideOthers = ReadInt(L"HideOthers", 0) != 0;
         LandLootOn = Config.LandLoot;
+        HideOthersOn = Config.HideOthers;
+        Config.LongPickup = ReadInt(L"LongPickup", 0) != 0;
+        Config.PickupCells = std::clamp(ReadInt(L"PickupCells", DefaultPickupCells), MinPickupCells, MaxPickupCells);
+        ApplyPickupRange();
         Config.View.Center = ReadInt(L"OverlayCenter", 0) != 0;
         Config.View.Opacity = std::clamp(ReadInt(L"OverlayOpacity", 60), OpacityStep, 100);
         Config.View.Minimap = ReadInt(L"DrawnMinimap", 1) != 0;
         wchar_t Extra[512]{};
         GetPrivateProfileStringW(L"RaidHelper", L"ExtraBossVnums", L"", Extra, 512, IniPath().c_str());
         Config.ExtraBossVnums = Extra;
+        OpenPage = std::clamp(ReadInt(L"Tab", 0), 0, PageCount - 1);
+        for (const Raids::Module* Raid : Raids::All()) {
+            for (const Raids::Option& Entry : Raid->Options) *Entry.Value = ReadInt(Entry.IniKey, *Entry.Value ? 1 : 0) != 0;
+        }
 
         std::unordered_set<int> Parsed;
         std::wstringstream Stream(Config.ExtraBossVnums);
@@ -339,13 +389,19 @@ namespace {
         WriteValue(L"LeverIcon", std::to_wstring(Config.LeverIcon));
         WriteValue(L"BossIcon", std::to_wstring(Config.BossIcon));
         WriteValue(L"ExtraBossVnums", Config.ExtraBossVnums);
+        WriteValue(L"SkullTraps", Config.SkullTraps ? L"1" : L"0");
         WriteValue(L"ShowEffects", Config.ShowEffects ? L"1" : L"0");
         WriteValue(L"CorrectEffect", std::to_wstring(Config.CorrectEffect));
         WriteValue(L"TrapEffect", std::to_wstring(Config.TrapEffect));
         WriteValue(L"Overlay", Config.Overlay ? L"1" : L"0");
         WriteValue(L"OverlayEverywhere", Config.OverlayEverywhere ? L"1" : L"0");
         WriteValue(L"LandLoot", Config.LandLoot ? L"1" : L"0");
+        WriteValue(L"HideOthers", Config.HideOthers ? L"1" : L"0");
         LandLootOn = Config.LandLoot;
+        HideOthersOn = Config.HideOthers;
+        WriteValue(L"LongPickup", Config.LongPickup ? L"1" : L"0");
+        WriteValue(L"PickupCells", std::to_wstring(Config.PickupCells));
+        ApplyPickupRange();
         WriteValue(L"OverlayCenter", Config.View.Center ? L"1" : L"0");
         WriteValue(L"OverlayOpacity", std::to_wstring(Config.View.Opacity));
         WriteValue(L"DrawnMinimap", Config.View.Minimap ? L"1" : L"0");
@@ -488,6 +544,14 @@ namespace {
         return Found != Learned.end() && Found->second.Good > 0 && Found->second.Good >= Found->second.Bad;
     }
 
+    bool RoomHasCorrect() {
+        if (RoomMap < 0) return false;
+        for (auto It = Learned.lower_bound({RoomMap, INT_MIN, INT_MIN}); It != Learned.end() && std::get<0>(It->first) == RoomMap; ++It) {
+            if (It->second.Good > 0 && It->second.Good >= It->second.Bad) return true;
+        }
+        return false;
+    }
+
     bool IsKnownTrap(const int X, const int Y) {
         if (RoomMap < 0) return false;
         const auto Found = Learned.find({RoomMap, X, Y});
@@ -533,7 +597,151 @@ namespace {
         return true;
     }
 
+    struct OtherPlayer {
+        std::vector<std::string> Fields;
+    };
+    std::mutex OthersLock;
+    std::unordered_map<long, OtherPlayer> OtherPlayers;
+    struct Companion {
+        long Owner;
+    };
+    std::unordered_map<long, Companion> OtherCompanions;
+    bool OthersHidden = false;
+    constexpr int HiddenSize = 1;
+
+    std::string Join(const std::vector<std::string>& Fields) {
+        std::string Raw = "in";
+        for (const std::string& Field : Fields) Raw += " " + Field;
+        return Raw;
+    }
+
+    std::string Masked(const OtherPlayer& Player) {
+        std::vector<std::string> Fields = Player.Fields;
+        if (Fields.size() > 1) Fields[1] = ".";
+        if (Fields.size() > 26) {
+            Fields[25] = "-1";
+            Fields[26] = "-";
+        }
+        if (Fields.size() > 12) Fields[12] = "-1.-1.-1.-1.-1.-1.-1.-1.-1.-1.-1";
+        if (Fields.size() > 31) Fields[31] = "0";
+        if (Fields.size() > 20) {
+            Fields[17] = "0";
+            Fields[18] = "0";
+            Fields[20] = "0";
+        }
+        if (Fields.size() > 22) Fields[22] = "0";
+        if (Fields.size() > 37) Fields[37] = std::to_string(HiddenSize);
+        if (Fields.size() > 39) Fields[39] = "0";
+        return Join(Fields);
+    }
+
+    std::string MaskedMode(const long Id) {
+        return "c_mode 1 " + std::to_string(Id) + " 0 0 0 0 " + std::to_string(HiddenSize) + " 0";
+    }
+
+    std::string SizePacket(const long Id, const int Size) {
+        return "char_sc 1 " + std::to_string(Id) + " " + std::to_string(Size);
+    }
+
+    long CompanionOwner(const Packet::InPacket& Packet) {
+        if (Packet.fields.size() <= 11) return -1;
+        try { return std::stol(Packet.fields[11]); } catch (...) { return -1; }
+    }
+
+    void Inject(const std::vector<std::string>& Packets) {
+        if (!CachedHost) return;
+        const auto Send = HostHas(HostBytes, InjectReceiveRawPacketForGame) ? CachedHost->InjectReceiveRawPacketForGame
+                                                                            : CachedHost->InjectReceiveRawPacket;
+        for (const std::string& Raw : Packets) Send(Raw.c_str());
+    }
+
+    bool TrackOther(const Packet::InPacket& Packet) {
+        std::vector<std::string> Replacement;
+        {
+            std::lock_guard Lock(OthersLock);
+            if (Packet.entityType == EntityType::Player) {
+                OtherPlayer& Player = OtherPlayers[Packet.entityID];
+                Player.Fields = Packet.fields;
+                if (!OthersHidden) return true;
+                Replacement = {Masked(Player), MaskedMode(Packet.entityID), SizePacket(Packet.entityID, HiddenSize)};
+            } else if (Packet.entityType == EntityType::NPC) {
+                const long Owner = CompanionOwner(Packet);
+                if (Owner <= 0) return true;
+                OtherCompanions[Packet.entityID] = {Owner};
+                return !(OthersHidden && OtherPlayers.contains(Owner));
+            } else {
+                return true;
+            }
+        }
+        Inject(Replacement);
+        return false;
+    }
+
+    bool OnCMode(const Packet::CModePacket& Packet) {
+        if (Packet.entityType != EntityType::Player) return true;
+        std::string Replacement;
+        {
+            std::lock_guard Lock(OthersLock);
+            const auto Found = OtherPlayers.find(Packet.entityID);
+            if (Found == OtherPlayers.end()) return true;
+            if (!OthersHidden) return true;
+            Replacement = MaskedMode(Packet.entityID);
+        }
+        Inject({Replacement});
+        return false;
+    }
+
+    void MoveOther(const Packet::MvPacket& Packet) {
+        std::lock_guard Lock(OthersLock);
+        const auto Found = OtherPlayers.find(Packet.entityID);
+        if (Found == OtherPlayers.end() || Found->second.Fields.size() <= 5) return;
+        Found->second.Fields[4] = std::to_string(Packet.xPos);
+        Found->second.Fields[5] = std::to_string(Packet.yPos);
+    }
+
+    bool UntrackOther(const Packet::OutPacket& Packet) {
+        std::lock_guard Lock(OthersLock);
+        if (Packet.entityType == EntityType::Player) OtherPlayers.erase(Packet.entityID);
+        else if (Packet.entityType == EntityType::NPC) {
+            const auto Found = OtherCompanions.find(Packet.entityID);
+            if (Found == OtherCompanions.end()) return true;
+            const bool Hidden = OthersHidden && OtherPlayers.contains(Found->second.Owner);
+            OtherCompanions.erase(Found);
+            if (Hidden) return false;
+        }
+        return true;
+    }
+
+    void HideOthers() {
+        std::vector<std::string> Packets;
+        {
+            std::lock_guard Lock(OthersLock);
+            if (OthersHidden) return;
+            OthersHidden = true;
+            for (const auto& [Id, Pet] : OtherCompanions) {
+                if (!OtherPlayers.contains(Pet.Owner)) continue;
+                Packets.push_back("out 2 " + std::to_string(Id));
+            }
+            for (const auto& [Id, Player] : OtherPlayers) {
+                Packets.push_back("out 1 " + std::to_string(Id));
+                Packets.push_back(Masked(Player));
+                Packets.push_back(MaskedMode(Id));
+                Packets.push_back(SizePacket(Id, HiddenSize));
+            }
+        }
+        Inject(Packets);
+    }
+
+    void OnRawPacket(const char* Packet, const bool IsSend) {
+        Raids::OnRawPacket(Packet, IsSend);
+        if (!IsSend && Packet && (std::strncmp(Packet, "raid 3 ", 7) == 0 || std::strncmp(Packet, "raidmbf ", 8) == 0)) {
+            RaidSeenAt = GetTickCount64();
+        }
+        if (!IsSend && Packet && std::strncmp(Packet, "raidbf 0 1", 10) == 0 && HideOthersOn) RaidWon = true;
+    }
+
     bool OnIn(const Packet::InPacket& Packet) {
+        if (!TrackOther(Packet)) return false;
         if (Packet.entityType == EntityType::Monster) {
             MapOverlay::OnMonsterIn(Packet.entityID);
             std::lock_guard Lock(TargetLock);
@@ -549,6 +757,7 @@ namespace {
             std::lock_guard Lock(TargetLock);
             LeverStates[Packet.entityID] = LeverVnum;
             LeverPositions[Packet.entityID] = {Packet.xPos, Packet.yPos};
+            Skulled.erase(Packet.entityID);
             Targets[Packet.entityID] = {Kind::Lever, Packet.xPos, Packet.yPos};
             Dirty = true;
         } else if (Packet.entityType == EntityType::Object && Packet.entityVNum == PulledLeverVnum) {
@@ -558,6 +767,7 @@ namespace {
             const bool NeverSeen = Previous == LeverStates.end();
             const bool WasRemoved = RemovedObjects.erase(Packet.entityID) > 0;
             LeverStates[Packet.entityID] = PulledLeverVnum;
+            Skulled.erase(Packet.entityID);
             if (SeenUnpulled) LearnPull({Packet.xPos, Packet.yPos}, true);
             else if (NeverSeen && WasRemoved) LearnPull({Packet.xPos, Packet.yPos}, false);
             if (Targets.erase(Packet.entityID)) Dirty = true;
@@ -592,6 +802,7 @@ namespace {
     }
 
     bool OnMove(const Packet::MvPacket& Packet) {
+        if (Packet.entityType == EntityType::Player) MoveOther(Packet);
         if (Packet.entityType != EntityType::Monster) return true;
         std::lock_guard Lock(TargetLock);
         const auto Found = Targets.find(Packet.entityID);
@@ -612,10 +823,12 @@ namespace {
     }
 
     bool OnOut(const Packet::OutPacket& Packet) {
+        if (!UntrackOther(Packet)) return false;
         if (Packet.entityType != EntityType::Monster && Packet.entityType != EntityType::Object) return true;
         std::lock_guard Lock(TargetLock);
         if (Packet.entityType == EntityType::Object) {
             RemovedObjects.insert(Packet.entityID);
+            Skulled.erase(Packet.entityID);
             // Someone else's pull often sends only out 9; a counter drop right before it makes it a correct lever.
             const auto State = LeverStates.find(Packet.entityID);
             const auto Where = LeverPositions.find(Packet.entityID);
@@ -630,12 +843,19 @@ namespace {
 
     bool OnMapChange(const Packet::CMapPacket&) {
         InRaid = false;
+        {
+            std::lock_guard Lock(OthersLock);
+            OtherPlayers.clear();
+            OtherCompanions.clear();
+            OthersHidden = false;
+        }
         MapOverlay::OnMapChange();
         std::lock_guard Lock(TargetLock);
         Targets.clear();
         LeverStates.clear();
         RemovedObjects.clear();
         LeverPositions.clear();
+        Skulled.clear();
         TrapGuesses.clear();
         Credits.clear();
         LastLeversLeft = -1;
@@ -915,8 +1135,34 @@ namespace {
         for (const MarkIcon& Icon : Icons) Names.emplace_back(Icon.Name);
         Picker->SetItems(std::move(Names));
         Picker->SetSelected(Selected);
-        Attach(Window, Picker->Widget());
+        Attach(Building, Picker->Widget());
         return Picker;
+    }
+
+    std::string LeverIn(const int Vnum, const long Id, const Position& Where) {
+        return "in 9 " + std::to_string(Vnum) + " " + std::to_string(Id) + " " + std::to_string(Where.X) + " "
+               + std::to_string(Where.Y) + " 1 0 0 0";
+    }
+
+    void SyncSkulls(const bool Restore = false) {
+        std::vector<std::string> Packets;
+        {
+            std::lock_guard Lock(TargetLock);
+            const bool Known = RoomHasCorrect();
+            for (const auto& [Id, State] : LeverStates) {
+                const auto Where = LeverPositions.find(Id);
+                if (Where == LeverPositions.end()) continue;
+                const bool Want = !Restore && Config.SkullTraps && State == LeverVnum && !RemovedObjects.contains(Id)
+                                  && !IsKnownCorrect(Where->second.X, Where->second.Y)
+                                  && (Known || IsKnownTrap(Where->second.X, Where->second.Y));
+                if (Want == Skulled.contains(Id)) continue;
+                Packets.push_back("out 9 " + std::to_string(Id));
+                Packets.push_back(LeverIn(Want ? SkullVnum : LeverVnum, Id, Where->second));
+                if (Want) Skulled.insert(Id);
+                else Skulled.erase(Id);
+            }
+        }
+        Inject(Packets);
     }
 
     void ClearEffects() {
@@ -1109,6 +1355,24 @@ namespace {
         return Marks;
     }
 
+    std::wstring PickupLine() {
+        return L"Range " + std::to_wstring(Config.PickupCells) + L" cells";
+    }
+
+    void StepPickup(const int Step) {
+        Config.PickupCells = std::clamp(Config.PickupCells + Step, MinPickupCells, MaxPickupCells);
+        SetLabel(PickupLabel, PickupText, PickupLine());
+        SaveSettings();
+    }
+
+    void __cdecl OnPickupDown(void*) {
+        StepPickup(-1);
+    }
+
+    void __cdecl OnPickupUp(void*) {
+        StepPickup(1);
+    }
+
     std::wstring OpacityLine() {
         return L"Opacity " + std::to_wstring(Config.View.Opacity) + L"%";
     }
@@ -1151,9 +1415,9 @@ namespace {
     }
 
     void AddHelp(const int16_t X, const int16_t Y, std::vector<std::wstring> Lines) {
-        TEWLabel* Label = AddLabel(Window, X, static_cast<int16_t>(Y - TextNudge), HelpWidth, L"(?)");
+        TEWLabel* Label = AddLabel(Building, X, static_cast<int16_t>(Y - TextNudge), HelpWidth, L"(?)");
         if (Label) Label->textColor = HelpColor;
-        Helps.push_back({AddHitArea(Window, X, Y, HelpWidth, 15), std::move(Lines)});
+        Helps.push_back({AddHitArea(Building, X, Y, HelpWidth, 15), std::move(Lines)});
     }
 
     int16_t AfterCheckbox(const wchar_t* Text) {
@@ -1161,23 +1425,61 @@ namespace {
     }
 
     void AddEffectRow(EffectEditor& Editor, const int16_t Top, const wchar_t* Title, std::vector<std::wstring> HelpLines) {
-        AddLabel(Window, Pad, static_cast<int16_t>(Top + 4), EffectLabelWidth, Title);
+        AddLabel(Building, Pad, static_cast<int16_t>(Top + 4), EffectLabelWidth, Title);
         AddHelp(static_cast<int16_t>(Pad + WidgetKit::MeasureText(1, Title) + 3), static_cast<int16_t>(Top + 4),
                 std::move(HelpLines));
-        TEWGraphicButtonWidget* Prev = AddSpriteButton(Window, {{476, 71, 12, 19}, {476, 49, 12, 19}, {476, 71, 12, 19}},
+        TEWGraphicButtonWidget* Prev = AddSpriteButton(Building, {{476, 71, 12, 19}, {476, 49, 12, 19}, {476, 71, 12, 19}},
                                                        &OnLookPrev, &Editor);
         Place(Prev, LookPrevX, static_cast<int16_t>(Top + 1), 12, 19);
         Editor.Box = WidgetKit::CreateEditBox(CachedHost, static_cast<int16_t>(LookPrevX + 14), static_cast<int16_t>(Top - 1),
                                               LookTextWidth, 22);
-        Attach(Window, Editor.Box.Frame);
+        Attach(Building, Editor.Box.Frame);
         Editor.Shown = std::to_wstring(*Editor.Value);
         if (Editor.Box.Edit) Editor.Box.Edit->SetText(Editor.Shown.c_str());
-        TEWGraphicButtonWidget* Next = AddSpriteButton(Window, {{495, 71, 12, 19}, {495, 49, 12, 19}, {495, 71, 12, 19}},
+        TEWGraphicButtonWidget* Next = AddSpriteButton(Building, {{495, 71, 12, 19}, {495, 49, 12, 19}, {495, 71, 12, 19}},
                                                        &OnLookNext, &Editor);
         Place(Next, static_cast<int16_t>(LookPrevX + 16 + LookTextWidth), static_cast<int16_t>(Top + 1), 12, 19);
-        AddBlueButton(Window, static_cast<int16_t>(LookPrevX + 34 + LookTextWidth), static_cast<int16_t>(Top - 1),
+        AddBlueButton(Building, static_cast<int16_t>(LookPrevX + 34 + LookTextWidth), static_cast<int16_t>(Top - 1),
                       L"Preview", &OnLookPreview, &Editor);
     }
+    void CloseDropdowns();
+
+    void ShowPage(const int Index) {
+        OpenPage = std::clamp(Index, 0, PageCount - 1);
+        for (int i = 0; i < PageCount; i++) {
+            Show(Pages[i], i == OpenPage);
+            WidgetKit::SetGameTabOpen(PageTabs[i], i == OpenPage);
+        }
+    }
+
+    void __cdecl OnPageTab(void* Argument) {
+        CloseDropdowns();
+        ShowPage(static_cast<int>(reinterpret_cast<intptr_t>(Argument)));
+        WriteValue(L"Tab", std::to_wstring(OpenPage));
+    }
+
+    void __cdecl OnRaidOptionChanged(void*) {
+        for (const Raids::Module* Raid : Raids::All()) {
+            for (const Raids::Option& Entry : Raid->Options) WriteValue(Entry.IniKey, *Entry.Value ? L"1" : L"0");
+        }
+    }
+
+    void CreateRaidsPage() {
+        int16_t Y = 8;
+        for (const Raids::Module* Raid : Raids::All()) {
+            if (TEWLabel* Title = AddLabel(Building, Pad, Y, WindowWidth - 2 * Pad, Raid->Name)) Title->textColor = RaidTitleColor;
+            Y += 22;
+            for (const Raids::Option& Entry : Raid->Options) {
+                TLBSWidget* Box = WidgetKit::CreateLabeledCheckbox(CachedHost, static_cast<int16_t>(Pad + 8), Y, Entry.Label, 200,
+                                                                   Entry.Value, &OnRaidOptionChanged);
+                Attach(Building, Box);
+                AddHelp(static_cast<int16_t>(AfterCheckbox(Entry.Label) + 8), Y, Entry.Help);
+                Y += 26;
+            }
+            Y += 10;
+        }
+    }
+
     void CreateSettingsWindow(TLBSWidget* Root) {
         const WidgetKit::WindowDesc Desc{WidgetKit::WindowStyle::Plain, 240, 140, WindowWidth, WindowHeight,
                                          L"Raid Helper", true};
@@ -1187,9 +1489,23 @@ namespace {
         Window->isVisible = false;
         Window->isRestrictedToScreen = true;
 
+        for (int i = 0; i < PageCount; i++) {
+            Pages[i] = Widget::Create<TLBSWidget>(CachedHost);
+            if (!Pages[i]) continue;
+            Place(Pages[i], 0, PageTop, WindowWidth, static_cast<int16_t>(WindowHeight - PageTop));
+            Attach(Window, Pages[i]);
+        }
+        const wchar_t* PageNames[PageCount] = {L"Markers", L"Map", L"Loot",
+                                               Raids::All().size() == 1 ? Raids::All()[0]->Name : L"Raids"};
+        for (int i = 0; i < PageCount; i++) {
+            PageTabs[i] = WidgetKit::CreateGameTab(CachedHost, Window, i, PageCount, PageNames[i], &OnPageTab,
+                                                   reinterpret_cast<void*>(static_cast<intptr_t>(i)), WidgetKit::GameTabEdge::Top);
+        }
+        Building = Pages[0] ? Pages[0] : Window;
+
         LeverBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, LeverTop, L"Levers", 70, &Config.ShowLevers,
                                                     &OnOptionChanged);
-        Attach(Window, LeverBox);
+        Attach(Building, LeverBox);
         AddHelp(AfterCheckbox(L"Levers"), LeverTop, {
             L"Marks levers on the minimap, only ones learned as correct.",
             L"A lever counts as correct when pulling it lowers the",
@@ -1197,21 +1513,30 @@ namespace {
         });
         BossBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, BossTop, L"Bosses", 70, &Config.ShowBosses,
                                                    &OnOptionChanged);
-        Attach(Window, BossBox);
+        Attach(Building, BossBox);
         AddHelp(AfterCheckbox(L"Bosses"), BossTop, {
             L"Marks bosses and mini-bosses on the minimap",
             L"until they die.",
         });
         CountBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, CountTop, L"Count on the minimap", 200,
                                                     &Config.ShowCount, &OnOptionChanged);
-        Attach(Window, CountBox);
+        Attach(Building, CountBox);
         AddHelp(AfterCheckbox(L"Count on the minimap"), CountTop, {
             L"Shows above the minimap how many correct levers",
             L"and bosses are left in this room.",
         });
+        SkullBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, SkullTop, L"Show wrong levers as a skull", 230,
+                                                    &Config.SkullTraps, &OnOptionChanged);
+        Attach(Building, SkullBox);
+        AddHelp(AfterCheckbox(L"Show wrong levers as a skull"), SkullTop, {
+            L"Every lever that isn't a known correct one looks like",
+            L"a skull on the ground, so you leave it alone.",
+            L"Needs this room's correct levers learned first.",
+            L"Clicking one still pulls it like a lever.",
+        });
         EffectsBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, EffectsTop, L"Ground effect on known levers", 230,
                                                       &Config.ShowEffects, &OnOptionChanged);
-        Attach(Window, EffectsBox);
+        Attach(Building, EffectsBox);
         AddHelp(AfterCheckbox(L"Ground effect on known levers"), EffectsTop, {
             L"Plays an effect on the ground at levers already learned,",
             L"so you can tell correct ones from traps in the world.",
@@ -1227,43 +1552,46 @@ namespace {
             L"Type its id, or step through them with the arrows.",
             L"Preview plays it on the nearest lever. 0 turns it off.",
         });
-        TEWGraphicButtonWidget* Forget = AddBlueButton(Window, Pad, ForgetTop, L"Forget this room", &OnForgetRoom, nullptr);
+        TEWGraphicButtonWidget* Forget = AddBlueButton(Building, Pad, ForgetTop, L"Forget this room", &OnForgetRoom, nullptr);
         if (Forget) {
             AddHelp(static_cast<int16_t>(Forget->rect.right + 4), static_cast<int16_t>(ForgetTop + 5), {
                 L"Forgets every lever learned in this room,",
                 L"correct and trap alike. Use it if it was learned wrong.",
             });
         }
+        Building = Pages[1] ? Pages[1] : Window;
         OverlayBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, OverlayTop, L"Map overlay (shows in raids)", 230,
                                                       &Config.Overlay, &OnOptionChanged);
-        Attach(Window, OverlayBox);
+        Attach(Building, OverlayBox);
         AddHelp(AfterCheckbox(L"Map overlay (shows in raids)"), OverlayTop, {
             L"A see-through map in the middle of the screen that",
             L"turns on by itself when you enter a raid room.",
             L"Clicks go through it. Red: monsters, gold: items,",
             L"green: players, the arrow is you.",
+            L"In a raid, M turns it on or off instead of opening",
+            L"the game's map.",
         });
         EverywhereBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, EverywhereTop, L"Also outside raids", 230,
                                                          &Config.OverlayEverywhere, &OnOptionChanged);
-        Attach(Window, EverywhereBox);
+        Attach(Building, EverywhereBox);
         AddHelp(AfterCheckbox(L"Also outside raids"), EverywhereTop, {
             L"Shows the map overlay on every map, not only in raids.",
             L"Needs \"Map overlay\" on.",
         });
         CenterBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, CenterTop, L"Keep me in the middle", 230,
                                                      &Config.View.Center, &OnOptionChanged);
-        Attach(Window, CenterBox);
+        Attach(Building, CenterBox);
         AddHelp(AfterCheckbox(L"Keep me in the middle"), CenterTop, {
             L"On: the map moves with you, so you stay in the middle",
             L"of the screen. Off: the whole map stays centered.",
         });
-        TEWGraphicButtonWidget* Down = AddSpriteButton(Window, {{476, 71, 12, 19}, {476, 49, 12, 19}, {476, 71, 12, 19}},
+        TEWGraphicButtonWidget* Down = AddSpriteButton(Building, {{476, 71, 12, 19}, {476, 49, 12, 19}, {476, 71, 12, 19}},
                                                        &OnOpacityDown, nullptr);
         Place(Down, Pad, static_cast<int16_t>(OpacityTop + 1), 12, 19);
-        OpacityLabel = AddLabel(Window, Pad + 14, static_cast<int16_t>(OpacityTop + 4), LookTextWidth, OpacityLine().c_str());
+        OpacityLabel = AddLabel(Building, Pad + 14, static_cast<int16_t>(OpacityTop + 4), LookTextWidth, OpacityLine().c_str());
         if (OpacityLabel) OpacityLabel->textAlignment = 3;
         OpacityText = OpacityLine();
-        TEWGraphicButtonWidget* Up = AddSpriteButton(Window, {{495, 71, 12, 19}, {495, 49, 12, 19}, {495, 71, 12, 19}},
+        TEWGraphicButtonWidget* Up = AddSpriteButton(Building, {{495, 71, 12, 19}, {495, 49, 12, 19}, {495, 71, 12, 19}},
                                                      &OnOpacityUp, nullptr);
         Place(Up, static_cast<int16_t>(Pad + 16 + LookTextWidth), static_cast<int16_t>(OpacityTop + 1), 12, 19);
         AddHelp(static_cast<int16_t>(Pad + 32 + LookTextWidth), static_cast<int16_t>(OpacityTop + 4), {
@@ -1272,44 +1600,89 @@ namespace {
         });
         MinimapBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, MinimapTop, L"Draw minimaps that have no picture", 260,
                                                       &Config.View.Minimap, &OnOptionChanged);
-        Attach(Window, MinimapBox);
-        LandBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, ThrowTop, L"Boss loot lands at once", 230,
-                                                   &Config.LandLoot, &OnOptionChanged);
-        Attach(Window, LandBox);
+        Attach(Building, MinimapBox);
         AddHelp(AfterCheckbox(L"Draw minimaps that have no picture"), MinimapTop, {
             L"Some maps, many raid rooms among them, only have a",
             L"placeholder picture on the top-right minimap.",
             L"This draws their real walkable area there instead.",
         });
+        Building = Pages[2] ? Pages[2] : Window;
+        LandBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, ThrowTop, L"Boss loot lands at once", 230,
+                                                   &Config.LandLoot, &OnOptionChanged);
+        Attach(Building, LandBox);
         AddHelp(AfterCheckbox(L"Boss loot lands at once"), ThrowTop, {
             L"Bosses throw their loot through the air. With this on,",
             L"it lies where it lands right away, so it is easy to",
             L"click. Only your game sees it this way.",
         });
-        StatusLabel = AddLabel(Window, Pad, StatusTop, WindowWidth - 2 * Pad, L"");
+        HideOthersBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, HideOthersTop, L"Hide others after a won raid", 230,
+                                                         &Config.HideOthers, &OnOptionChanged);
+        Attach(Building, HideOthersBox);
+        AddHelp(AfterCheckbox(L"Hide others after a won raid"), HideOthersTop, {
+            L"Once the raid is won, other players shrink to a dot",
+            L"with no name, gear, wings, SP or fairy, and their pets",
+            L"and partners go away, so the loot is easy to see.",
+            L"They come back when you leave the map.",
+        });
+        PickupBox = WidgetKit::CreateLabeledCheckbox(CachedHost, Pad, PickupTop, L"Longer pick-up range", 230,
+                                                     &Config.LongPickup, &OnOptionChanged);
+        Attach(Building, PickupBox);
+        AddHelp(AfterCheckbox(L"Longer pick-up range"), PickupTop, {
+            L"The pick-up keys (X and `) grab the nearest item, but",
+            L"only within about 3 cells. With this on they reach",
+            L"items further away: you walk there and pick it up.",
+        });
+        {
+            TEWGraphicButtonWidget* Down = AddSpriteButton(Building, {{476, 71, 12, 19}, {476, 49, 12, 19}, {476, 71, 12, 19}},
+                                                           &OnPickupDown, nullptr);
+            Place(Down, Pad, static_cast<int16_t>(PickupCellsTop + 1), 12, 19);
+            PickupLabel = AddLabel(Building, Pad + 14, static_cast<int16_t>(PickupCellsTop + 4), LookTextWidth, PickupLine().c_str());
+            if (PickupLabel) PickupLabel->textAlignment = 3;
+            PickupText = PickupLine();
+            TEWGraphicButtonWidget* Up = AddSpriteButton(Building, {{495, 71, 12, 19}, {495, 49, 12, 19}, {495, 71, 12, 19}},
+                                                         &OnPickupUp, nullptr);
+            Place(Up, static_cast<int16_t>(Pad + 16 + LookTextWidth), static_cast<int16_t>(PickupCellsTop + 1), 12, 19);
+            AddHelp(static_cast<int16_t>(Pad + 32 + LookTextWidth), static_cast<int16_t>(PickupCellsTop + 4), {
+                L"Pick-up range",
+                L"How far the pick-up keys look for an item, in cells.",
+                L"Only used while \"Longer pick-up range\" is on.",
+            });
+        }
+        Building = Pages[0] ? Pages[0] : Window;
+        StatusLabel = AddLabel(Building, Pad, StatusTop, WindowWidth - 2 * Pad, L"");
         if (StatusLabel) StatusLabel->textColor = HintColor;
         StatusText.clear();
-        LearnedLabel = AddLabel(Window, Pad, LearnedTop, WindowWidth - 2 * Pad, L"");
+        LearnedLabel = AddLabel(Building, Pad, LearnedTop, WindowWidth - 2 * Pad, L"");
         if (LearnedLabel) LearnedLabel->textColor = HintColor;
         LearnedText.clear();
 
         LeverPreview = CreateSprite(Config.LeverIcon);
-        Attach(Window, LeverPreview);
+        Attach(Building, LeverPreview);
         RefreshPreview(LeverPreview, Config.LeverIcon, LeverTop);
         BossPreview = CreateSprite(Config.BossIcon);
-        Attach(Window, BossPreview);
+        Attach(Building, BossPreview);
         RefreshPreview(BossPreview, Config.BossIcon, BossTop);
 
         BossPicker = CreatePicker(BossTop, Config.BossIcon, &OnBossIcon);
         LeverPicker = CreatePicker(LeverTop, Config.LeverIcon, &OnLeverIcon);
+        Building = Pages[3] ? Pages[3] : Window;
+        CreateRaidsPage();
+        Building = nullptr;
+        ShowPage(OpenPage);
         Attach(Root, Window);
     }
 
     void ForgetWindow() {
         Window = nullptr;
-        LeverBox = BossBox = CountBox = EffectsBox = nullptr;
-        OverlayBox = EverywhereBox = CenterBox = MinimapBox = LandBox = nullptr;
+        for (TLBSWidget*& Page : Pages) Page = nullptr;
+        for (WidgetKit::GameTab& Tab : PageTabs) Tab = {};
+        Building = nullptr;
+        LeverBox = BossBox = CountBox = EffectsBox = SkullBox = nullptr;
+        OverlayBox = EverywhereBox = CenterBox = MinimapBox = LandBox = HideOthersBox = nullptr;
         OpacityLabel = nullptr;
+        PickupLabel = nullptr;
+        PickupText.clear();
+        PickupBox = nullptr;
         OpacityText.clear();
         Helps.clear();
         HintShown = false;
@@ -1343,6 +1716,7 @@ extern "C" {
         ImGui::SetCurrentContext(Context);
         ImGui::SetAllocatorFunctions(AllocFunc, FreeFunc, AllocUserData);
         CachedHost = Host;
+        HostBytes = HostSize;
         {
             HMODULE Self = nullptr;
             GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1362,6 +1736,8 @@ extern "C" {
         Packet::SubscribePacket(Host, &OnMapChange);
         Packet::SubscribePacket(Host, &OnRaidCounters);
         Packet::SubscribePacket(Host, &OnThrow);
+        Packet::SubscribePacket(Host, &OnCMode);
+        if (HostHas(HostSize, SetRawPacketObserver)) Host->SetRawPacketObserver(&OnRawPacket);
     }
 
     __declspec(dllexport) void ModShutdown() {
@@ -1373,9 +1749,14 @@ extern "C" {
             Packet::UnsubscribePacket(CachedHost, &OnMapChange);
             Packet::UnsubscribePacket(CachedHost, &OnRaidCounters);
             Packet::UnsubscribePacket(CachedHost, &OnThrow);
+            if (HostHas(HostBytes, SetRawPacketObserver)) CachedHost->SetRawPacketObserver(nullptr);
         }
+        Raids::Remove();
         if (LearnedDirty.exchange(false)) SaveLearned();
+        SyncSkulls(true);
         ClearEffects();
+        MapKey::Detach();
+        PickupRange::Restore();
         MapOverlay::Remove(CachedHost);
         MapImage::StopPlaceholderScan();
         GameHint::Destroy();
@@ -1395,8 +1776,11 @@ extern "C" {
         if (!CachedHost || !Root || !Root->childrenList) return;
         static WidgetKit::WindowRaiser Raiser;
         Raiser.Tick(Window, tickContext);
+        if (RaidWon.exchange(false)) HideOthers();
         if (!tickContext.isPlayerLoaded) {
             Show(Window, false);
+            MapKey::SetActive(false);
+            ZoneWarning::Hide();
             return;
         }
 
@@ -1405,6 +1789,7 @@ extern "C" {
             ForgetWindow();
             MapOverlay::Forget();
             GameHint::Destroy();
+            Raids::Remove();
             AttachedRoot = Root;
             CreateSettingsWindow(Root);
         }
@@ -1423,6 +1808,7 @@ extern "C" {
         }
 
         const bool HaveMiniMap = EnsureContainer(Root);
+        const bool TargetsChanged = Dirty.load();
         if (HaveMiniMap) {
             if (tickContext.mapWidth != KnownMapWidth || tickContext.mapHeight != KnownMapHeight) {
                 KnownMapWidth = tickContext.mapWidth;
@@ -1438,8 +1824,20 @@ extern "C" {
         }
         LastPlayerX = tickContext.playerX;
         LastPlayerY = tickContext.playerY;
+        if (TargetsChanged) SyncSkulls();
         SyncEffects();
-        const bool OverlayOn = Config.Overlay && (InRaid || Config.OverlayEverywhere);
+        Raids::Tick(CachedHost, Root, tickContext);
+        MapKey::Attach();
+        const bool Raiding = InRaid || GetTickCount64() - RaidSeenAt < RaidSeenFor;
+        MapKey::SetActive(Raiding);
+        if (MapKey::TakePress()) {
+            Config.Overlay = !Config.Overlay;
+            if (OverlayBox && OverlayBox->childrenList && OverlayBox->childrenList->count > 0) {
+                WidgetKit::SetChecked(static_cast<TEWGraphicButtonWidget*>(OverlayBox->childrenList->list[0]), Config.Overlay);
+            }
+            SaveSettings();
+        }
+        const bool OverlayOn = Config.Overlay && (Raiding || Config.OverlayEverywhere);
         MapOverlay::Tick(CachedHost, Root, tickContext, OverlayOn, Config.View,
                          OverlayOn ? OverlayMarks() : std::vector<MapOverlay::Mark>{});
 
@@ -1461,7 +1859,10 @@ extern "C" {
             const bool Open = !Window->isVisible;
             if (!Open) CloseDropdowns();
             Show(Window, Open);
-            if (Open) Window->BubbleUp();
+            if (Open) {
+                ShowPage(OpenPage);
+                Window->BubbleUp();
+            }
         }
         const std::vector<std::wstring>* HelpLines = nullptr;
         if (Window->isVisible) {
