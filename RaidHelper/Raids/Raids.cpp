@@ -4,9 +4,15 @@
 
 namespace Raids {
     Module* GlacerusModule();
+    Module* KertosModule();
+    std::vector<Module*> MechanicModules();
 
     const std::vector<Module*>& All() {
-        static const std::vector<Module*> List = {GlacerusModule()};
+        static const std::vector<Module*> List = [] {
+            std::vector<Module*> Made = {GlacerusModule(), KertosModule()};
+            for (Module* Entry : MechanicModules()) Made.push_back(Entry);
+            return Made;
+        }();
         return List;
     }
 

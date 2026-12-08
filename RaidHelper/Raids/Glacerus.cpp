@@ -1,11 +1,17 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -13,8 +19,13 @@
 
 #include "RaidModule.h"
 #include "ZoneWarning.h"
+#include "FrozenNames.h"
+#include "../ArrowMarks.h"
 #include "EffectCatalog.h"
 #include "GroundEffects.h"
+#include "../MapOverlay.h"
+#include "../Memory.h"
+#include "TMapMoveObjBase.h"
 
 namespace {
     constexpr int BossVnum = 2049;
@@ -24,8 +35,9 @@ namespace {
     constexpr ULONGLONG ZonesBeforeMs = 3000;
     constexpr ULONGLONG RecordBeforeMs = 3000;
     constexpr ULONGLONG RecordAfterMs = 8000;
-    constexpr double ZoneRadius = 2.5;
-    constexpr int MarkEffect = 4732;
+    constexpr int ZoneReach = 4;
+    constexpr double ZoneRadius = ZoneReach;
+    constexpr int MarkEffect = 3041;
     constexpr int TrailStep = 3;
     constexpr int TrailMarks = 6;
     constexpr uint32_t FirstGuideHandle = 0x7E530000;
@@ -45,6 +57,42 @@ namespace {
 
     bool WarnEnabled = true;
     bool RecordEnabled = true;
+    bool FrozenEnabled = true;
+    bool WarningOurs = false;
+
+    void ShowWarning(const ModHost* Host, TLBSWidget* Root, const std::wstring& Title, const std::wstring& Detail) {
+        ZoneWarning::Show(Host, Root, Title, Detail);
+        WarningOurs = true;
+    }
+
+    void HideWarning() {
+        if (!WarningOurs) return;
+        ZoneWarning::Hide();
+        WarningOurs = false;
+    }
+    bool FrozenArrows = true;
+    bool ArrowsShown = false;
+    constexpr uint32_t FrozenArrowColor = 0xFF00FF00;
+
+    void UpdateArrows(const bool Wanted) {
+        std::vector<uintptr_t> Objects;
+        if (Wanted) {
+            for (const long Id : FrozenNames::FrozenIds()) {
+                if (const uintptr_t Object = MapOverlay::PlayerObject(Id)) Objects.push_back(Object);
+            }
+        }
+        if (Objects.empty()) {
+            if (ArrowsShown) ArrowMarks::Set({}, FrozenArrowColor);
+            ArrowsShown = false;
+            return;
+        }
+        if (!ArrowMarks::Attach()) return;
+        ArrowMarks::Set(Objects, FrozenArrowColor);
+        ArrowsShown = true;
+    }
+    bool ChatterHidden = true;
+    constexpr int GlacerusRaid = 17;
+    std::atomic<bool> InGlacerus{false};
     bool GuideEnabled = true;
 
     struct Mark {
@@ -54,6 +102,14 @@ namespace {
         ULONGLONG Spawned;
     };
     std::vector<Mark> Marks;
+
+    constexpr ULONGLONG FrozenLookAfterMs = 700;
+    constexpr int MaxFreezeCaptures = 4;
+    constexpr uint32_t PlayerEffects = offsetof(TMapMoveObjBase, fxList);
+    int CaptureStage = 0;
+    int CapturesDone = 0;
+    ULONGLONG FrozenAt = 0;
+    std::map<uintptr_t, long> Before;
 
     std::mutex Lock;
     long BossId = -1;
@@ -105,6 +161,14 @@ namespace {
     }
 
     void OnPacket(const char* Packet) {
+        FrozenNames::OnPacket(Packet);
+        if (std::strncmp(Packet, "rdlst", 5) == 0) {
+            int Raid = 0;
+            if (std::sscanf(Packet, "%*s %*d %*d %d", &Raid) == 1) InGlacerus = Raid == GlacerusRaid;
+        } else if (std::strncmp(Packet, "c_map ", 6) == 0) {
+            const size_t Length = std::strlen(Packet);
+            if (Length && Packet[Length - 1] == '1') InGlacerus = false;
+        }
         const ULONGLONG Now = GetTickCount64();
         std::lock_guard Guard(Lock);
         if (RecordEnabled && BossId >= 0 && !Noisy(Packet)) {
@@ -144,6 +208,7 @@ namespace {
             if (Effect == ShoutEffect) {
                 ShoutAt = Now;
                 PhaseOver = false;
+                if (CaptureStage == 0 && CapturesDone < MaxFreezeCaptures) CaptureStage = 1;
                 std::erase_if(Zones, [&](const Zone& Old) { return Now - Old.Seen > ZonesBeforeMs; });
                 if (RecordEnabled && !Recording_) {
                     Recording_ = true;
@@ -152,6 +217,10 @@ namespace {
                 }
             } else if (Effect == FreezeEffect) {
                 PhaseOver = true;
+                if (CaptureStage == 2) {
+                    CaptureStage = 3;
+                    FrozenAt = Now;
+                }
             }
         }
     }
@@ -178,6 +247,59 @@ namespace {
         File << "=== zone phase " << Stamp << "\n";
         for (const Line& Entry : Recording) {
             File << static_cast<long long>(Entry.At) - static_cast<long long>(Start) << "\t" << Entry.Text << "\n";
+        }
+    }
+
+    std::filesystem::path FreezeLogPath() {
+        return LogPath().parent_path() / L"glacerus-freeze.log";
+    }
+
+    std::map<uintptr_t, long> EffectsInSight() {
+        std::map<uintptr_t, long> Found;
+        for (const uintptr_t Object : MapOverlay::PlayerObjects()) {
+            int32_t Id = 0;
+            uintptr_t List = 0, Items = 0;
+            int32_t Count = 0;
+            if (!Memory::Read(Object + offsetof(TMapObjBase, objectID), Id) || !Memory::Read(Object + PlayerEffects, List) || !Memory::Read(List + 4, Items)
+                || !Memory::Read(List + 8, Count) || Count <= 0 || Count > 200) {
+                continue;
+            }
+            for (int32_t i = 0; i < Count; i++) {
+                uintptr_t Effect = 0;
+                if (Memory::Read(Items + i * 4u, Effect) && Effect) Found[Effect] = Id;
+            }
+        }
+        return Found;
+    }
+
+    void WriteNewEffects() {
+        const std::map<uintptr_t, long> After = EffectsInSight();
+        std::ofstream File(FreezeLogPath(), std::ios::app | std::ios::binary);
+        if (!File) return;
+        File << "=== freeze: " << Before.size() << " effects before, " << After.size() << " after\n";
+        for (const auto& [Effect, Id] : After) {
+            if (Before.contains(Effect)) continue;
+            uint32_t Words[16]{};
+            Memory::Copy(Words, Effect, sizeof(Words));
+            File << "player " << Id << " " << Memory::ClassName(Effect);
+            char Hex[12];
+            for (const uint32_t Word : Words) {
+                std::snprintf(Hex, sizeof(Hex), " %08X", Word);
+                File << Hex;
+            }
+            File << "\n";
+        }
+    }
+
+    void RunCapture(const ULONGLONG Now) {
+        if (CaptureStage == 1) {
+            Before = EffectsInSight();
+            CaptureStage = 2;
+        } else if (CaptureStage == 3 && Now - FrozenAt >= FrozenLookAfterMs) {
+            WriteNewEffects();
+            Before.clear();
+            CaptureStage = 0;
+            CapturesDone++;
         }
     }
 
@@ -221,6 +343,8 @@ namespace {
     }
 
     void Tick(const ModHost* Host, TLBSWidget* Root, const TickContext& Context) {
+        FrozenNames::Tick(Root, FrozenEnabled && Context.isPlayerLoaded);
+        UpdateArrows(FrozenArrows && Context.isPlayerLoaded);
         const ULONGLONG Now = GetTickCount64();
         std::vector<Zone> Shown;
         ULONGLONG Start = 0;
@@ -239,6 +363,7 @@ namespace {
                     Recording.clear();
                 }
             }
+            if (CaptureStage == 1 || CaptureStage == 3) RunCapture(Now);
             if (!PhaseOver && Now - ShoutAt > FreezeAfterMs + 500) PhaseOver = true;
             Active = !PhaseOver && ShoutAt;
             if (Active) {
@@ -247,7 +372,7 @@ namespace {
             }
         }
         if (!Active || !Context.isPlayerLoaded) {
-            ZoneWarning::Hide();
+            HideWarning();
             ClearMarks();
             return;
         }
@@ -257,38 +382,43 @@ namespace {
         const std::wstring Left = L" (" + std::to_wstring(SecondsLeft) + L" s)";
         if (Shown.empty()) {
             ClearMarks();
-            if (WarnEnabled) ZoneWarning::Show(Host, Root, L"Get into a zone!", L"Zone positions not known yet" + Left);
+            if (WarnEnabled) ShowWarning(Host, Root, L"Get into a zone!", L"Zone positions not known yet" + Left);
             return;
         }
         const Zone* Nearest = nullptr;
-        double Best = 1e9;
+        int Best = INT_MAX;
         for (const Zone& Candidate : Shown) {
-            const double Distance = std::hypot(Candidate.X - Context.playerX, Candidate.Y - Context.playerY);
-            if (Distance < Best) {
-                Best = Distance;
+            const int Outside = std::max(std::abs(Candidate.X - Context.playerX), std::abs(Candidate.Y - Context.playerY)) - ZoneReach;
+            if (Outside < Best) {
+                Best = Outside;
                 Nearest = &Candidate;
             }
         }
-        if (Best <= ZoneRadius) {
-            ZoneWarning::Hide();
+        if (Best <= 0) {
+            HideWarning();
             ClearMarks();
             return;
         }
         ShowWay(Context.playerX, Context.playerY, Nearest->X, Nearest->Y);
         if (!WarnEnabled) return;
-        const int Cells = static_cast<int>(std::lround(Best));
-        ZoneWarning::Show(Host, Root, L"You are not in a zone!",
+        const int Cells = Best;
+        ShowWarning(Host, Root, L"You are not in a zone!",
                           L"Nearest zone: " + std::to_wstring(Cells) + (Cells == 1 ? L" cell " : L" cells ")
                           + Direction(Nearest->X - Context.playerX, Nearest->Y - Context.playerY) + Left);
     }
 
     void Remove() {
+        ArrowMarks::Set({}, FrozenArrowColor);
+        ArrowsShown = false;
+        FrozenNames::Remove();
         std::lock_guard Guard(Lock);
         if (Recording_ && ShoutAt) FlushRecording(ShoutAt);
         Recording_ = false;
         Recording.clear();
         ResetMap();
         ClearMarks();
+        CaptureStage = 0;
+        Before.clear();
     }
 
     Raids::Module Glacerus{
@@ -307,6 +437,25 @@ namespace {
                 L"trail of marks from you to it while the zones are",
                 L"open.",
             }},
+            {L"Frozen names in blue", L"GlacerusFrozenNames", &FrozenEnabled, {
+                L"Frozen names in blue",
+                L"Players frozen by Glacerus show in dark blue in the",
+                L"raid list on the right, so you can find and unfreeze",
+                L"them. Their color comes back when they thaw.",
+            }},
+            {L"Arrows over frozen players", L"GlacerusFrozenArrows", &FrozenArrows, {
+                L"Arrows over frozen players",
+                L"Puts a green copy of the target arrow over every",
+                L"frozen player, so you can see who to unfreeze.",
+                L"Experimental.",
+            }},
+            {L"Hide NPC chatter", L"GlacerusHideChatter", &ChatterHidden, {
+                L"Hide NPC chatter",
+                L"NPCs and monsters in the Glacerus raid keep saying",
+                L"random lines in speech bubbles that cover the fight.",
+                L"This hides them. Players' chat, the boss's warnings",
+                L"and raid messages still show.",
+            }},
             {L"Save zone phases", L"GlacerusRecord", &RecordEnabled, {
                 L"Save zone phases",
                 L"Writes the packets around each zone phase to",
@@ -321,6 +470,10 @@ namespace {
 }
 
 namespace Raids {
+    bool HideGlacerusChatter() {
+        return ChatterHidden && InGlacerus;
+    }
+
     Module* GlacerusModule() {
         return &Glacerus;
     }
