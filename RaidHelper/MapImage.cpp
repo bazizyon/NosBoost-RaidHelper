@@ -205,25 +205,33 @@ namespace MapImage {
             return Exe.substr(0, Exe.find_last_of("\\/") + 1) + "NostaleData\\";
         }
 
-        std::vector<uint8_t> ReadFile(const std::string& Path) {
-            std::ifstream File(Path, std::ios::binary);
-            return {std::istreambuf_iterator<char>(File), std::istreambuf_iterator<char>()};
-        }
-
-        template <typename Visit>
-        void ForEachEntry(const std::vector<uint8_t>& File, const std::atomic<bool>& Stop, Visit&& Callback) {
-            if (File.size() < 0x15) return;
+        template <typename Want, typename Visit>
+        void ForEachEntry(const std::string& Path, const std::atomic<bool>& Stop, Want&& Wanted, Visit&& Callback) {
+            FILE* File = nullptr;
+            if (fopen_s(&File, Path.c_str(), "rb") != 0 || !File) return;
+            struct Closer { FILE* F; ~Closer() { fclose(F); } } Close{File};
+            _fseeki64(File, 0, SEEK_END);
+            const long long FileSize = _ftelli64(File);
+            uint8_t Head[0x15];
+            if (FileSize < 0x15 || _fseeki64(File, 0, SEEK_SET) != 0 || fread(Head, 1, sizeof(Head), File) != sizeof(Head)) return;
             uint32_t Count;
-            std::memcpy(&Count, File.data() + 0x10, 4);
-            if (Count > 100000 || 0x15 + static_cast<size_t>(Count) * 8 > File.size()) return;
+            std::memcpy(&Count, Head + 0x10, 4);
+            if (Count > 100000 || 0x15 + static_cast<long long>(Count) * 8 > FileSize) return;
+            std::vector<uint32_t> Table(static_cast<size_t>(Count) * 2);
+            if (Count && fread(Table.data(), 8, Count, File) != Count) return;
+            std::vector<uint8_t> Entry;
             for (uint32_t i = 0; i < Count && !Stop; i++) {
-                uint32_t Id, Offset, Size;
-                std::memcpy(&Id, File.data() + 0x15 + i * 8, 4);
-                std::memcpy(&Offset, File.data() + 0x19 + i * 8, 4);
-                if (static_cast<size_t>(Offset) + 13 > File.size()) continue;
-                std::memcpy(&Size, File.data() + Offset + 8, 4);
-                if (static_cast<size_t>(Offset) + 13 + Size > File.size()) continue;
-                Callback(Id, File[Offset + 12] != 0, File.data() + Offset + 13, static_cast<size_t>(Size));
+                const uint32_t Id = Table[i * 2], Offset = Table[i * 2 + 1];
+                if (!Wanted(Id)) continue;
+                uint8_t EntryHead[13];
+                if (Offset + 13LL > FileSize || _fseeki64(File, Offset, SEEK_SET) != 0
+                    || fread(EntryHead, 1, 13, File) != 13) continue;
+                uint32_t Size;
+                std::memcpy(&Size, EntryHead + 8, 4);
+                if (Offset + 13LL + Size > FileSize) continue;
+                Entry.resize(Size);
+                if (Size && fread(Entry.data(), 1, Size, File) != Size) continue;
+                Callback(Id, EntryHead[12] != 0, Entry.data(), static_cast<size_t>(Size));
             }
         }
 
@@ -233,10 +241,10 @@ namespace MapImage {
         std::mutex ResultLock;
         std::unordered_set<int> Placeholders;
 
-        void Scan() {
+        void ScanFiles() {
             std::unordered_map<int, uint64_t> Layouts;
             const std::string Folder = DataFolder();
-            ForEachEntry(ReadFile(Folder + "NStcData.NOS"), StopScan,
+            ForEachEntry(Folder + "NStcData.NOS", StopScan, [](uint32_t) { return true; },
                          [&](const uint32_t Id, const bool Packed, const uint8_t* Data, const size_t Size) {
                 std::vector<uint8_t> Plain;
                 if (Packed ? !Unzip(Data, Size, Plain) : (Plain.assign(Data, Data + Size), false)) return;
@@ -247,9 +255,9 @@ namespace MapImage {
             for (int Part = 0; Part < 32 && !StopScan; Part++) {
                 char Name[32];
                 std::snprintf(Name, sizeof(Name), "NStpData%02X.NOS", Part);
-                ForEachEntry(ReadFile(Folder + Name), StopScan,
+                ForEachEntry(Folder + Name, StopScan,
+                             [](const uint32_t Id) { return Id >= MinimapImageBase && Id < MinimapImageBase + MinimapIdRange; },
                              [&](const uint32_t Id, bool, const uint8_t* Data, const size_t Size) {
-                    if (Id < MinimapImageBase || Id >= MinimapImageBase + MinimapIdRange) return;
                     ByPicture[Hash(Data, Size)].push_back(static_cast<int>(Id - MinimapImageBase));
                 });
             }
@@ -269,6 +277,14 @@ namespace MapImage {
                 Placeholders = std::move(Found);
             }
             ScanDone = true;
+        }
+
+        void Scan() {
+            try {
+                ScanFiles();
+            } catch (...) {
+                ScanDone = true;
+            }
         }
 
         float Sample(const Grid& Map, const std::vector<float>& Values, const float X, const float Y) {

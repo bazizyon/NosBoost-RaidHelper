@@ -28,12 +28,17 @@ add_library(RaidHelper SHARED
         RaidHelper/MapImage.cpp
         RaidHelper/MapOverlay.cpp
         RaidHelper/MapKey.cpp
+        RaidHelper/BossGauge.cpp
+        RaidHelper/ArrowMarks.cpp
         RaidHelper/PickupRange.cpp
         RaidHelper/GameCall.cpp
         RaidHelper/GameHint.cpp
         RaidHelper/ItemCatalog.cpp
         RaidHelper/Raids/Raids.cpp
         RaidHelper/Raids/Glacerus.cpp
+        RaidHelper/Raids/Kertos.cpp
+        RaidHelper/Raids/Mechanics.cpp
+        RaidHelper/Raids/FrozenNames.cpp
         RaidHelper/Raids/ZoneWarning.cpp
         RaidHelper/resources.rc
         WidgetKit/WidgetKit.cpp
@@ -57,7 +62,8 @@ target_include_directories(RaidHelper PRIVATE
         ${imgui_SOURCE_DIR}
 )
 
-target_compile_options(RaidHelper PRIVATE /EHsc /MP)
+target_compile_options(RaidHelper PRIVATE /EHsc /MP /Z7)
+target_link_options(RaidHelper PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 
 if(NOT DEFINED ENV{CI})
     set_target_properties(RaidHelper PROPERTIES

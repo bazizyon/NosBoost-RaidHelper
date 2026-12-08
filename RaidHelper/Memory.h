@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 struct TLBSWidget;
@@ -14,6 +15,7 @@ namespace Memory {
     }
 
     bool IsClass(const void* Object, const char* Name);
+    std::string ClassName(uintptr_t Object);
 
     class RootLookup {
     public:

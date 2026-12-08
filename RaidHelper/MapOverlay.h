@@ -29,6 +29,8 @@ namespace MapOverlay {
 
     void Tick(const ModHost* Host, TLBSWidget* Root, const TickContext& Context, bool Visible, const Options& Settings,
               const std::vector<Mark>& Marks);
+    uintptr_t PlayerObject(long Id);
+    std::vector<uintptr_t> PlayerObjects();
     void Forget();
     void Remove(const ModHost* Host);
 }

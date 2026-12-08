@@ -13,6 +13,9 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include "TSceneManager.h"
+#include "TMapItemObj.h"
+#include "TList.h"
 
 namespace MapOverlay {
     namespace {
@@ -34,19 +37,19 @@ namespace MapOverlay {
 
         constexpr uint8_t ScenePattern[] = {0xA1, 0, 0, 0, 0, 0, 0, 0, 0, 0x58, 0x00, 0x0F, 0x84, 0xBF};
         constexpr char SceneMask[] = "x????????xxxxx";
-        constexpr uint32_t SceneGrid = 0x20;
+        constexpr uint32_t SceneGrid = offsetof(TSceneManager, mapGrid);
         constexpr uint32_t GridCells = 4;
-        constexpr uint32_t ScenePlayers = 0x0C;
-        constexpr uint32_t SceneMonsters = 0x10;
-        constexpr uint32_t SceneItems = 0x18;
-        constexpr uint32_t SceneOwnPlayer = 0x30;
-        constexpr uint32_t ListItems = 0x04;
-        constexpr uint32_t ListCount = 0x08;
+        constexpr uint32_t ScenePlayers = offsetof(TSceneManager, npcListPtr);
+        constexpr uint32_t SceneMonsters = offsetof(TSceneManager, itemListPtr);
+        constexpr uint32_t SceneItems = offsetof(TSceneManager, groundItemListPtr);
+        constexpr uint32_t SceneOwnPlayer = offsetof(TSceneManager, mapPlayerObjPtr);
+        constexpr uint32_t ListItems = offsetof(TList<uintptr_t>, list);
+        constexpr uint32_t ListCount = offsetof(TList<uintptr_t>, count);
         constexpr int32_t MaxListCount = 5000;
-        constexpr uint32_t ObjectId = 0x08;
-        constexpr uint32_t ObjectWorldX = 0x58;
-        constexpr uint32_t ObjectWorldY = 0x60;
-        constexpr uint32_t ItemObjectVnum = 0xC8;
+        constexpr uint32_t ObjectId = offsetof(TMapObjBase, objectID);
+        constexpr uint32_t ObjectWorldX = offsetof(TMapObjBase, drawnX);
+        constexpr uint32_t ObjectWorldY = offsetof(TMapObjBase, drawnY);
+        constexpr uint32_t ItemObjectVnum = offsetof(TMapItemObj, vnum);
         constexpr int GoldVnum = 1046;
 
         struct Spot {
@@ -107,6 +110,7 @@ namespace MapOverlay {
         std::mutex DeadLock;
         std::unordered_set<long> Dead;
         bool GridDirty = true;
+        int32_t OverlayId = 0;
 
         std::unordered_set<int32_t> Replaced;
         int MinimapChecked = -1;
@@ -309,9 +313,17 @@ namespace MapOverlay {
                                       ScreenShare * ScreenHeight / Current.Grid.Height, MaxScale});
             Current.TextureScale = std::min(Current.Scale, static_cast<float>(MaxTextureSide)
                                                                / static_cast<float>(std::max(Current.Grid.Width, Current.Grid.Height)));
-            const std::vector<uint8_t> Png = MapImage::EncodePng(MapImage::Overlay(Current.Grid, Current.Values, Current.TextureScale));
-            Current.ImageId = Host->LoadUiImage(Png.data(), static_cast<uint32_t>(Png.size()), &Current.ImageWidth,
-                                                &Current.ImageHeight);
+            const MapImage::Picture Picture = MapImage::Overlay(Current.Grid, Current.Values, Current.TextureScale);
+            const std::vector<uint8_t> Png = MapImage::EncodePng(Picture);
+            if (OverlayId && Host->ReplaceGameTexture &&
+                Host->ReplaceGameTexture(2, OverlayId, Png.data(), static_cast<uint32_t>(Png.size()))) {
+                Current.ImageWidth = static_cast<uint16_t>(Picture.Width);
+                Current.ImageHeight = static_cast<uint16_t>(Picture.Height);
+            } else {
+                OverlayId = Host->LoadUiImage(Png.data(), static_cast<uint32_t>(Png.size()), &Current.ImageWidth,
+                                              &Current.ImageHeight);
+            }
+            Current.ImageId = OverlayId;
         }
 
         void RestoreMinimaps(const ModHost* Host) {
@@ -501,6 +513,49 @@ namespace MapOverlay {
             Show(Self, false);
         }
         Show(Container, true);
+    }
+
+    uintptr_t PlayerObject(const long Id) {
+        const uintptr_t Manager = Scene();
+        if (!Manager) return 0;
+        uintptr_t Object = 0;
+        int32_t ObjectIdValue = 0;
+        if (Memory::Read(Manager + SceneOwnPlayer, Object) && Object && Memory::Read(Object + ObjectId, ObjectIdValue)
+            && ObjectIdValue == Id) {
+            return Object;
+        }
+        uintptr_t List = 0, Items = 0;
+        int32_t Count = 0;
+        if (!Memory::Read(Manager + ScenePlayers, List) || !Memory::Read(List + ListItems, Items)
+            || !Memory::Read(List + ListCount, Count) || Count <= 0 || Count > MaxListCount) {
+            return 0;
+        }
+        for (int32_t i = 0; i < Count; i++) {
+            if (Memory::Read(Items + i * sizeof(uintptr_t), Object) && Object
+                && Memory::Read(Object + ObjectId, ObjectIdValue) && ObjectIdValue == Id) {
+                return Object;
+            }
+        }
+        return 0;
+    }
+
+    std::vector<uintptr_t> PlayerObjects() {
+        std::vector<uintptr_t> Found;
+        const uintptr_t Manager = Scene();
+        if (!Manager) return Found;
+        uintptr_t Object = 0, List = 0, Items = 0;
+        int32_t Count = 0;
+        if (Memory::Read(Manager + SceneOwnPlayer, Object) && Object) Found.push_back(Object);
+        if (!Memory::Read(Manager + ScenePlayers, List) || !Memory::Read(List + ListItems, Items)
+            || !Memory::Read(List + ListCount, Count) || Count <= 0 || Count > MaxListCount) {
+            return Found;
+        }
+        std::vector<uintptr_t> Objects(static_cast<size_t>(Count));
+        if (!Memory::Copy(Objects.data(), Items, Objects.size() * sizeof(uintptr_t))) return Found;
+        for (const uintptr_t Entry : Objects) {
+            if (Entry && (Found.empty() || Entry != Found.front())) Found.push_back(Entry);
+        }
+        return Found;
     }
 
     void Forget() {
